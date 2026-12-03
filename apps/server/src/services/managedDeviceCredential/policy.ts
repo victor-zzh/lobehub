@@ -4,6 +4,7 @@ import type { TaskContext, TaskRunTrigger, UserInterventionConfig } from '@lobec
 
 import { TaskModel } from '@/database/models/task';
 import { TopicModel } from '@/database/models/topic';
+import { CHANNEL_TOPIC_TRIGGER } from '@/database/utils/topicVisibility';
 import { resolveForegroundInterventionConfig } from '@/server/services/aiAgent/foregroundIntervention';
 import { readTaskRun } from '@/server/services/taskRunner/runProvenance';
 import type { ToolExecutionContext } from '@/server/services/toolExecution/types';
@@ -17,6 +18,16 @@ const ownerOptedIn = (config?: UserInterventionConfig) =>
 /** Triggers nobody can attach a prompt to: the Task runs exactly as it was written. */
 const AUTOMATION_TRIGGERS = new Set<TaskRunTrigger>(['heartbeat', 'schedule']);
 
+export interface ManagedCredentialPolicyRun {
+  db: LobeChatDatabase;
+  metadata: Record<string, unknown> | null | undefined;
+  parentOperationId?: string | null;
+  topicId?: string | null;
+  trigger?: string | null;
+  userId: string;
+  workspaceId?: string;
+}
+
 /**
  * Whether an unattended run is the owner's own automation: a scheduled or
  * heartbeat tick of a Task this user wrote, directly or in an ordinary chat of
@@ -29,12 +40,7 @@ const AUTOMATION_TRIGGERS = new Set<TaskRunTrigger>(['heartbeat', 'schedule']);
  */
 const isOwnerAutomation = async (
   ctx: Pick<ToolExecutionContext, 'botContext' | 'isSubAgent' | 'taskId'>,
-  run: {
-    db: LobeChatDatabase;
-    metadata: Record<string, unknown> | null | undefined;
-    userId: string;
-    workspaceId?: string;
-  },
+  run: ManagedCredentialPolicyRun,
 ) => {
   if (ctx.botContext || ctx.isSubAgent) return false;
   const stamped = readTaskRun(run.metadata);
@@ -59,6 +65,31 @@ const isOwnerAutomation = async (
 };
 
 /**
+ * Whether an unattended run is the requester's own top-level Channel run:
+ * started with `trigger === 'channel'` inside their private Channel topic, not
+ * a shared-agent visitor turn, an inbound webhook wake on that topic, a bot
+ * session or a child operation.
+ */
+const isOwnerChannelRun = async (
+  ctx: Pick<ToolExecutionContext, 'agentShareVisitor' | 'botContext' | 'isSubAgent' | 'topicId'>,
+  run: ManagedCredentialPolicyRun,
+) => {
+  if (ctx.botContext || ctx.isSubAgent || ctx.agentShareVisitor) return false;
+  if (run.parentOperationId || run.trigger !== CHANNEL_TOPIC_TRIGGER) return false;
+  if (!run.topicId || ctx.topicId !== run.topicId) return false;
+
+  const topic = await new TopicModel(run.db, run.userId, run.workspaceId).findById(run.topicId);
+  return (
+    !!topic &&
+    topic.userId === run.userId &&
+    topic.trigger === CHANNEL_TOPIC_TRIGGER &&
+    !topic.senderId &&
+    !topic.metadata?.bot &&
+    !topic.metadata?.botCreator
+  );
+};
+
+/**
  * Whether the approval policy covers an `authorizeDeviceCredential` call that no
  * person approved on a card.
  *
@@ -67,23 +98,23 @@ const isOwnerAutomation = async (
  *   the call through; deriving it again keeps a call that reached the tool any
  *   other way from granting itself a credential.
  * - An unattended run carries no choice of the owner's, so it is covered only
- *   when it is the owner's own automation and their saved approval setting
- *   would have let the call through in a conversation.
+ *   when it is the owner's own automation or top-level Channel run and their
+ *   saved approval setting would have let the call through in a conversation.
  */
 export const coveredByApprovalPolicy = async (
   ctx: Pick<
     ToolExecutionContext,
-    'botContext' | 'isSubAgent' | 'taskId' | 'userInterventionConfig'
+    | 'agentShareVisitor'
+    | 'botContext'
+    | 'isSubAgent'
+    | 'taskId'
+    | 'topicId'
+    | 'userInterventionConfig'
   >,
-  run: {
-    db: LobeChatDatabase;
-    metadata: Record<string, unknown> | null | undefined;
-    userId: string;
-    workspaceId?: string;
-  },
+  run: ManagedCredentialPolicyRun,
 ) => {
   const config = ctx.userInterventionConfig;
   if (config?.approvalMode !== 'headless') return ownerOptedIn(config);
-  if (!(await isOwnerAutomation(ctx, run))) return false;
+  if (!(await isOwnerAutomation(ctx, run)) && !(await isOwnerChannelRun(ctx, run))) return false;
   return ownerOptedIn(await resolveForegroundInterventionConfig(run.db, run.userId));
 };
